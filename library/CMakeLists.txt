@@ -107,6 +107,13 @@ set(src_crypto
     lalu/lalu_aes.c         # GCM/AES: lalu_gcm_setkey/starts/update_ad/update/finish
     lalu/lalu_aes_util.c
     lalu/lalu_key_mgr.c     # lalu_key_mgr_program_key / load_key_to_engine used by lalu_aes.c
+    #   SHA3: sha3.c routed to the LALU SHA3 engine (CONFIG_ENABLE_LALU_SHA3).
+    #   ML-DSA: PQC engine verify (lalu_mldsa_verify), from ECFW main branch.
+    lalu/lalu_sha3.c
+    lalu/lalu_sha3_sponge.c
+    lalu/lalu_pqc.c
+    lalu/lalu_pqc_options.c
+    lalu/lalu_dilithium.c
 )
 
 set(src_x509
@@ -374,6 +381,7 @@ target_compile_definitions(${mbedcrypto_target} PRIVATE
     CONFIG_ENABLE_LALU_PKE_ECDSA   # ecp.c scalar-mul -> lalu_ecp_mul_simplified (lalu_ecdsa_ecp.c + lalu_pke_utils.c)
     # CONFIG_ENABLE_LALU_GCM       # kept in SOFTWARE: LALU GCM HW path bus-stalls at runtime (unresolved)
     CONFIG_ENABLE_LALU_AES         # enables lalu_aes.h / lalu_aes.c AES engine driver
+    CONFIG_ENABLE_LALU_SHA3        # sha3.c -> LALU SHA3 engine (lalu_sha3_sponge.c)
 )
 
 set(lib_target "${MBEDTLS_TARGET_PREFIX}lib")

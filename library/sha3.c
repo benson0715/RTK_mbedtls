@@ -51,6 +51,20 @@
 #include "mbedtls/platform.h"
 #endif /* MBEDTLS_SELF_TEST */
 
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+/*
+ * Realtek LALU SHA3 engine offload (RTS5918).
+ *
+ * A context that owns the engine (lalu_sha3_hw_is_owner(ctx)) is in HW mode:
+ * ctx->state is then only the 200-byte staging buffer for pending input and
+ * ctx->index the number of pending bytes. Any other context is plain software.
+ * If the engine is busy at starts() the operation simply runs in software.
+ * When ML-DSA needs the engine it preempts the owner, which converts itself
+ * to software (rtk_sha3_hw_to_sw) without losing data.
+ */
+#include "lalu_sha3_sponge.h"
+#endif
+
 #define XOR_BYTE 0x6
 
 /* Precomputed masks for the iota transform.
@@ -244,6 +258,47 @@ static void keccak_f1600(mbedtls_sha3_context *ctx)
     }
 }
 
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+/*
+ * Write the software-equivalent Keccak state of HW-mode @src into @state:
+ * engine state (all full blocks absorbed) XOR the pending bytes, which is
+ * exactly what the software path holds at the same ctx->index.
+ */
+static void rtk_sha3_hw_snapshot(const mbedtls_sha3_context *src,
+                                 uint64_t state[25])
+{
+    uint8_t pending[1152 / 8];          /* largest SHA3 rate: SHA3-224 */
+    uint32_t n = src->index;
+    uint32_t i;
+
+    memcpy(pending, src->state, n);
+    lalu_sha3_hw_read_state(state);
+    for (i = 0; i < n; i++) {
+        ((uint8_t *) state)[i] ^= pending[i];
+    }
+    mbedtls_platform_zeroize(pending, sizeof(pending));
+}
+
+/* Preempt callback and helper: move HW-mode @owner to software. */
+static void rtk_sha3_hw_to_sw(void *owner)
+{
+    mbedtls_sha3_context *ctx = (mbedtls_sha3_context *) owner;
+
+    rtk_sha3_hw_snapshot(ctx, ctx->state);
+    lalu_sha3_hw_release(ctx);
+}
+
+static uint32_t rtk_sha3_hw_spec(mbedtls_sha3_id id)
+{
+    switch (id) {
+        case MBEDTLS_SHA3_224: return LALU_SHA3_SPEC_R1152;
+        case MBEDTLS_SHA3_256: return LALU_SHA3_SPEC_R1088;
+        case MBEDTLS_SHA3_384: return LALU_SHA3_SPEC_R832;
+        default:               return LALU_SHA3_SPEC_R576;
+    }
+}
+#endif /* CONFIG_ENABLE_LALU_SHA3 */
+
 void mbedtls_sha3_init(mbedtls_sha3_context *ctx)
 {
     memset(ctx, 0, sizeof(mbedtls_sha3_context));
@@ -255,12 +310,33 @@ void mbedtls_sha3_free(mbedtls_sha3_context *ctx)
         return;
     }
 
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+    lalu_sha3_hw_release(ctx);          /* no-op unless ctx owns the engine */
+#endif
     mbedtls_platform_zeroize(ctx, sizeof(mbedtls_sha3_context));
 }
 
 void mbedtls_sha3_clone(mbedtls_sha3_context *dst,
                         const mbedtls_sha3_context *src)
 {
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+    if (lalu_sha3_hw_is_owner(src)) {
+        /* The engine has one state: give dst a software copy. */
+        uint64_t state[25];
+
+        rtk_sha3_hw_snapshot(src, state);
+        if (lalu_sha3_hw_is_owner(dst)) {
+            lalu_sha3_hw_release(dst);
+        }
+        *dst = *src;
+        memcpy(dst->state, state, sizeof(state));
+        mbedtls_platform_zeroize(state, sizeof(state));
+        return;
+    }
+    if (lalu_sha3_hw_is_owner(dst)) {
+        lalu_sha3_hw_release(dst);
+    }
+#endif
     *dst = *src;
 }
 
@@ -293,6 +369,11 @@ int mbedtls_sha3_starts(mbedtls_sha3_context *ctx, mbedtls_sha3_id id)
     memset(ctx->state, 0, sizeof(ctx->state));
     ctx->index = 0;
 
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+    /* Restarting a ctx that already owns the engine just re-programs it. */
+    (void) lalu_sha3_hw_acquire(ctx, rtk_sha3_hw_spec(id), rtk_sha3_hw_to_sw, 0);
+#endif
+
     return 0;
 }
 
@@ -303,6 +384,13 @@ int mbedtls_sha3_update(mbedtls_sha3_context *ctx,
                         const uint8_t *input,
                         size_t ilen)
 {
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+    if (lalu_sha3_hw_is_owner(ctx)) {
+        lalu_sha3_hw_absorb((uint8_t *) ctx->state, &ctx->index,
+                            ctx->max_block_size, input, ilen);
+        return 0;
+    }
+#endif
     if (ilen >= 8) {
         // 8-byte align index
         int align_bytes = 8 - (ctx->index % 8);
@@ -352,6 +440,16 @@ int mbedtls_sha3_finish(mbedtls_sha3_context *ctx,
         }
         olen = ctx->olen;
     }
+
+#if defined(CONFIG_ENABLE_LALU_SHA3)
+    if (lalu_sha3_hw_is_owner(ctx)) {
+        /* SHA3 output (<= 64 B) is always within the first squeezed block. */
+        lalu_sha3_hw_final((uint8_t *) ctx->state, ctx->index);
+        memcpy(output, ctx->state, olen);
+        ret = 0;
+        goto exit;
+    }
+#endif
 
     ABSORB(ctx, ctx->index, XOR_BYTE);
     ABSORB(ctx, ctx->max_block_size - 1, 0x80);
