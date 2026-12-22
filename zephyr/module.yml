@@ -1,6 +1,10 @@
-build:
-  cmake-ext: True
-  kconfig-ext: True
+# Realtek LALU HW-accelerated mbedtls fork.
+# Used only as TF-M's secure mbedcrypto source (TFM_MBEDCRYPTO_PATH, set by
+# N4SHT17W/CMakeLists.txt); TF-M builds it with its own CMake. It is NOT the
+# Zephyr 'mbedtls' module, so no Zephyr build/Kconfig integration here.
+# (The upstream 'build: cmake-ext/kconfig-ext' entries made Zephyr look for a
+#  Kconfig of module 'rtk_mbedtls_hw' that does not exist -> Kconfig error.)
+name: rtk_mbedtls_hw
 security:
   external-references:
     - cpe:2.3:a:arm:mbed_tls:3.6.2:*:*:*:*:*:*:*
